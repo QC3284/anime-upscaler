@@ -12,6 +12,9 @@
   --denoise     开启降噪（默认关闭；实测会明显改变模型对画面的解读）
   --compare     额外输出 <输出名>_对比.jpg（左：普通放大，右：实际结果）
   --overwrite   批量模式下重做已存在的文件（默认跳过，方便断点续跑）
+  --recursive   批量时递归子目录，输出保持原有目录结构
+  --min-side N  只处理短边 < N 的图，已经够大的跳过
+  --report X.csv 批量结束后导出 CSV（含尺寸、耗时、改写分数）
 
 自动优先: OpenVINO(Intel核显/CPU优化) > CUDA(NVIDIA) > DirectML(Win任意卡)
           > ROCM(AMD) > CoreML(Mac) > CPU
@@ -107,6 +110,20 @@ def save_image(img, path, quality=95):
 
 
 # ---------------- 模式判断 ----------------
+
+def _save_with_alpha(res, out, alpha):
+    """有透明通道就回填；GIF 输入存成 PNG（调色板会掉画质）。"""
+    root, ext = os.path.splitext(out)
+    if ext.lower() == ".gif":
+        out = root + ".png"
+    if alpha is not None:
+        res = res.convert("RGBA")
+        res.putalpha(alpha.resize(res.size, Image.LANCZOS))
+        if os.path.splitext(out)[1].lower() not in (".png", ".webp"):
+            out = root + ".png"
+    save_image(res, out)
+    return out
+
 
 def _gray(arr):
     return arr.astype(np.float32).mean(2)
@@ -428,48 +445,131 @@ def rewrite_score(src_img, result):
 IMG_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")
 
 
+def _scan_images(inp_dir, recursive=False):
+    """返回 [(相对路径, 绝对路径)]，按路径排序。"""
+    items = []
+    if recursive:
+        for root, dirs, fs in os.walk(inp_dir):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for f in sorted(fs):
+                if f.lower().endswith(IMG_EXTS) and not f.startswith("."):
+                    full = os.path.join(root, f)
+                    items.append((os.path.relpath(full, inp_dir), full))
+    else:
+        for f in sorted(os.listdir(inp_dir)):
+            if f.lower().endswith(IMG_EXTS) and not f.startswith("."):
+                items.append((f, os.path.join(inp_dir, f)))
+    return items
+
+
+def _probe(path):
+    """读尺寸与帧数，失败返回 None。"""
+    try:
+        with Image.open(path) as im:
+            return im.size, getattr(im, "n_frames", 1)
+    except Exception:
+        return None
+
+
 def batch(inp_dir, out_dir, target_w=0, tile=0, mode="model", denoise=None,
-          compare=False, overwrite=False, no_check=False):
+          compare=False, overwrite=False, no_check=False, recursive=False,
+          min_side=0, report="", gif_mode=None):
     """整个目录放大一遍。已存在的输出默认跳过，单张失败不影响后面的。"""
-    os.makedirs(out_dir, exist_ok=True)
-    files = sorted(f for f in os.listdir(inp_dir)
-                   if f.lower().endswith(IMG_EXTS) and not f.startswith("."))
-    if not files:
+    items = _scan_images(inp_dir, recursive)
+    if not items:
         sys.exit(f"{inp_dir} 里没有找到图片（{'/'.join(IMG_EXTS)}）")
 
+    # 预读尺寸：用于时间估算和 --min-side 过滤（只读文件头，很快）
+    meta = {}
+    for rel, full in items:
+        info = _probe(full)
+        if info:
+            meta[rel] = info
+
+    todo = items
+    skipped_big = []
+    if min_side > 0:
+        todo = [it for it in items if meta.get(it[0]) and min(meta[it[0]][0]) < min_side]
+        skipped_big = [it for it in items if it not in todo]
+        print(f"[批量] {len(items)} 张中 {len(skipped_big)} 张短边 ≥{min_side}px，跳过", flush=True)
+        if not todo:
+            print("[批量] 没有需要处理的图片")
+            return
+
+    # 时间估算：模型固定 4 倍，算力按「4 倍后的像素」而不是原图算
+    if mode in ("model", "auto") and target_w > 0:
+        px_out = 0
+        n_model = 0
+        for rel, _ in todo:
+            if rel not in meta:
+                continue
+            (w0, h0), nf = meta[rel]
+            if mode == "auto":
+                # 粗略按 auto 判据估计：短边 <720 才走模型
+                if min(w0, h0) >= 720:
+                    continue
+            px_out += (w0 * 4) * (h0 * 4) * max(1, nf)
+            n_model += 1
+        est = px_out / 40000
+        if est > 60:
+            print(f"[批量] 约 {n_model} 张会走模型，中间结果合计 {px_out/1e6:.0f}MP，"
+                  f"预计 {int(est//60)} 分 {est%60:.0f} 秒", flush=True)
+            if est > 1200:
+                print("       模型固定 4 倍：源图越大越慢。如果这批图本来就不小，"
+                      "加 --mode clean 几分钟就能跑完", flush=True)
+
+    os.makedirs(out_dir, exist_ok=True)
     ok = skip = 0
     failed = []
     scores = []
+    rows = []
+    for rel, _ in skipped_big:
+        w0, h0 = meta.get(rel, ((0, 0), 1))[0]
+        rows.append([rel, f"{w0}x{h0}", "", "", "", "", "跳过", f"短边 ≥{min_side}px，未处理"])
     t_all = time.time()
-    print(f"[批量] {len(files)} 张 -> {out_dir}", flush=True)
-    for i, name in enumerate(files, 1):
-        src = os.path.join(inp_dir, name)
-        stem, ext = os.path.splitext(name)
+    print(f"[批量] {len(todo)} 张 -> {out_dir}", flush=True)
+
+    for i, (rel, src) in enumerate(todo, 1):
+        stem, ext = os.path.splitext(rel)
         ext = ext.lower()
         dst = os.path.join(out_dir, stem + ext)
+        os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
         outs = [dst]
         if ext == ".gif":
             fmt = os.environ.get("ANIME_GIF_FORMAT", "webp").lower()
             outs.append(os.path.join(out_dir, stem + (".gif" if fmt == "gif" else ".webp")))
         if not overwrite and any(os.path.exists(o) for o in outs):
-            print(f"[{i}/{len(files)}] 跳过（已存在）{name}", flush=True)
+            print(f"[{i}/{len(todo)}] 跳过（已存在）{rel}", flush=True)
             skip += 1
+            rows.append([rel, "", "", "", "", "", "跳过", "输出已存在"])
             continue
-        print(f"[{i}/{len(files)}] {name}", flush=True)
+        print(f"[{i}/{len(todo)}] {rel}", flush=True)
         t = time.time()
         try:
             sc = upscale(src, dst, target_w, tile, mode=mode, denoise=denoise,
-                         compare=compare, no_check=no_check)
+                         compare=compare, no_check=no_check, gif_mode=gif_mode)
+            dt = time.time() - t
             if sc:
-                scores.append((name, sc[0], sc[2]))
+                scores.append((rel, sc[0], sc[2]))
             ok += 1
-            print(f"          └ {time.time() - t:.1f}s", flush=True)
+            print(f"          └ {dt:.1f}s", flush=True)
+            w0, h0 = meta.get(rel, ((0, 0), 1))[0]
+            row = [rel, f"{w0}x{h0}", "", mode, f"{dt:.1f}",
+                   f"{sc[0]:.1f}" if sc else "", "成功", sc[2] if sc else ""]
+            # 记录实际输出尺寸
+            real = outs[0] if os.path.exists(outs[0]) else (outs[1] if len(outs) > 1 else "")
+            if real and os.path.exists(real):
+                with Image.open(real) as im:
+                    row[2] = f"{im.size[0]}x{im.size[1]}"
+            rows.append(row)
         except SystemExit as e:
-            failed.append((name, str(e)))
+            failed.append((rel, str(e)))
             print(f"          └ 失败：{e}", flush=True)
+            rows.append([rel, "", "", mode, "", "", "失败", str(e)[:120]])
         except Exception as e:  # noqa: BLE001
-            failed.append((name, repr(e)))
+            failed.append((rel, repr(e)))
             print(f"          └ 失败：{e!r}", flush=True)
+            rows.append([rel, "", "", mode, "", "", "失败", repr(e)[:120]])
 
     dur = time.time() - t_all
     print("")
@@ -486,25 +586,47 @@ def batch(inp_dir, out_dir, target_w=0, tile=0, mode="model", denoise=None,
             print("   重度改写：" + "，".join(f"{n} {p:.1f}dB" for n, p, _ in heavy))
             print("   这些图建议用 --mode clean 或降低放大倍数重做。")
 
+    if report:
+        import csv
+        os.makedirs(os.path.dirname(os.path.abspath(report)) or ".", exist_ok=True)
+        with open(report, "w", newline="", encoding="utf-8-sig") as f:
+            wr = csv.writer(f)
+            wr.writerow(["文件", "原尺寸", "输出尺寸", "模式", "耗时(s)", "改写(dB)", "状态", "说明"])
+            wr.writerows(rows)
+        print(f"[报告] {report}（{len(rows)} 行，Excel 可直接打开）")
 
-def upscale_gif(inp, out, target_w=0, tile=0, pad=16, scale=4):
-    """逐帧超分再拼回动画。默认输出 WebP（GIF 只有 256 色）。"""
+
+def upscale_gif(inp, out, target_w=0, tile=0, pad=16, scale=4, mode=None):
+    """逐帧放大再拼回动画。默认输出 WebP（GIF 只有 256 色）。
+
+    默认用 clean（LANCZOS）：动画逐帧跑模型极慢（每帧一次 4 倍推理），
+    且每帧的噪声不同会让模型「猜」出不同细节，播起来闪烁。
+    ANIME_GIF_MODE=model 可强制逐帧超分。
+    """
     gif = Image.open(inp)
     n = gif.n_frames
     fmt = os.environ.get("ANIME_GIF_FORMAT", "webp").lower()
+    if mode is None:
+        mode = os.environ.get("ANIME_GIF_MODE", "clean").lower()
+    use_model = (mode == "model")
     root, _ = os.path.splitext(out)
     out = root + (".gif" if fmt == "gif" else ".webp")
-    print(f"[动画] {n} 帧，逐帧推理 -> {fmt.upper()}（ANIME_GIF_FORMAT=gif 可改回 GIF）",
-          flush=True)
 
-    if tile <= 0:
-        tile, _ = auto_tile()
-    threads = int(os.environ.get("ANIME6B_THREADS", "0"))
-    if threads <= 0:
-        threads = max(1, min(4, os.cpu_count() or 1))
-    provs, note = select_backend(pick_providers(), threads)
-    print(f"[ALLINONE] 本次使用: {provs[0]}" + (f"  ← {note}" if note else ""), flush=True)
-    sess, iname = _open_session(provs, threads)
+
+    if use_model:
+        if tile <= 0:
+            tile, _ = auto_tile()
+        threads = int(os.environ.get("ANIME6B_THREADS", "0"))
+        if threads <= 0:
+            threads = max(1, min(4, os.cpu_count() or 1))
+        provs, note = select_backend(pick_providers(), threads)
+        print(f"[ALLINONE] 本次使用: {provs[0]}" + (f"  ← {note}" if note else ""), flush=True)
+        sess, iname = _open_session(provs, threads)
+        print(f"[动画] 逐帧超分模式：{n} 帧，约 {n*3}~{n*8} 秒", flush=True)
+    else:
+        sess = iname = None
+        print(f"[动画] 逐帧重采样模式：{n} 帧（快，且帧间不闪烁；"
+              f"逐帧超分设 ANIME_GIF_MODE=model）", flush=True)
 
     tmp = tempfile.mkdtemp(prefix="gif_")
     paths, durs = [], []
@@ -517,12 +639,18 @@ def upscale_gif(inp, out, target_w=0, tile=0, pad=16, scale=4):
         has_a = a.getextrema()[0] < 250
         flat = Image.new("RGB", fr.size, (255, 255, 255))
         flat.paste(fr, (0, 0), a)
-        arr = np.array(flat).astype(np.float32) / 255.0
-        o = _run_tiles(arr, sess, iname, tile, pad, scale, progress=False)
-        res = Image.fromarray(o)
-        if target_w > 0 and target_w != res.width:
-            res = res.resize((target_w, max(1, round(target_w * res.height / res.width))),
-                             Image.LANCZOS)
+        if use_model:
+            arr = np.array(flat).astype(np.float32) / 255.0
+            o = _run_tiles(arr, sess, iname, tile, pad, scale, progress=False)
+            res = Image.fromarray(o)
+            if target_w > 0 and target_w != res.width:
+                res = res.resize((target_w, max(1, round(target_w * res.height / res.width))),
+                                 Image.LANCZOS)
+        else:
+            tw = target_w if target_w > 0 else flat.width * 2
+            res = flat.resize((tw, max(1, round(tw * flat.height / flat.width))),
+                              Image.LANCZOS)
+            res = res.filter(ImageFilter.UnsharpMask(radius=1.0, percent=70, threshold=2))
         if has_a:
             res = res.convert("RGBA")
             res.putalpha(a.resize(res.size, Image.LANCZOS))
@@ -550,11 +678,17 @@ def upscale_gif(inp, out, target_w=0, tile=0, pad=16, scale=4):
 
 
 def upscale(inp, out, target_w=0, tile=0, mode="model", denoise=None, compare=False,
-            no_check=False):
+            no_check=False, gif_mode=None):
     """入口：先判断该不该用模型，再分派。"""
     raw = Image.open(inp)
     if getattr(raw, "n_frames", 1) > 1:
-        upscale_gif(inp, out, target_w, tile)
+        nf = raw.n_frames
+        tw = target_w
+        if tw > 0 and tw > raw.width * 2:
+            tw = raw.width * 2
+            print(f"[动画] {nf} 帧，目标宽按 2 倍封顶 {raw.width} -> {tw}"
+                  f"（{tw} 宽已经够用；要更大请单独指定）", flush=True)
+        upscale_gif(inp, out, tw, tile, mode=gif_mode)
         return None
     alpha = None
     if raw.mode in ("RGBA", "LA") or (raw.mode == "P" and "transparency" in raw.info):
@@ -597,6 +731,12 @@ def upscale(inp, out, target_w=0, tile=0, mode="model", denoise=None, compare=Fa
     if denoise is None:
         denoise = False          # 默认不降噪：实测降噪会明显改变模型对画面的解读
     print(f"[模式] {chosen}（噪点 {noise:.1f} / 锐度 {sharp:.0f}）— {reason}", flush=True)
+    if chosen == "model" and target_w > 0 and mode == "model":
+        ratio = target_w / w
+        if ratio < 2.0 and min(w, src.height) > 800:
+            mid = (w * 4) * (src.height * 4) / 1e6
+            print(f"[提示] 只放大 {ratio:.1f} 倍，却要按 4 倍算（中间 {mid:.0f}MP）。"
+                  f"这张图本身不小，--mode clean 几秒就能到同样尺寸", flush=True)
     if chosen == "model" and noise >= 20 and denoise is False:
         print("[提示] 噪点偏高：加 --denoise 能压掉颗粒，但会改变模型的解读（细节可能被重画）",
               flush=True)
@@ -647,10 +787,14 @@ def upscale(inp, out, target_w=0, tile=0, mode="model", denoise=None, compare=Fa
 if __name__ == "__main__":
     argv = sys.argv[1:]
     mode = "model"
+    mode_explicit = False
     denoise = None
     compare = False
     overwrite = False
     no_check = False
+    recursive = False
+    min_side = 0
+    report = ""
     pos = []
     i = 0
     while i < len(argv):
@@ -660,6 +804,7 @@ if __name__ == "__main__":
         elif a == "--mode" and i + 1 < len(argv):
             i += 1
             mode = argv[i]
+            mode_explicit = True
         elif a == "--denoise":
             denoise = True
         elif a == "--no-denoise":
@@ -670,6 +815,18 @@ if __name__ == "__main__":
             overwrite = True
         elif a == "--no-check":
             no_check = True
+        elif a == "--recursive":
+            recursive = True
+        elif a.startswith("--min-side="):
+            min_side = int(a.split("=", 1)[1])
+        elif a == "--min-side" and i + 1 < len(argv):
+            i += 1
+            min_side = int(argv[i])
+        elif a.startswith("--report="):
+            report = a.split("=", 1)[1]
+        elif a == "--report" and i + 1 < len(argv):
+            i += 1
+            report = argv[i]
         elif a in ("-h", "--help"):
             print(__doc__)
             sys.exit(0)
@@ -681,11 +838,14 @@ if __name__ == "__main__":
         sys.exit(1)
     if mode not in ("auto", "clean", "model"):
         sys.exit("--mode 只能是 auto / clean / model")
+    # 动画默认 clean：逐帧模型极慢，且帧间细节不一致会闪烁
+    gif_mode = os.environ.get("ANIME_GIF_MODE") or ("model" if mode_explicit and mode == "model" else "clean")
     target = int(pos[2]) if len(pos) > 2 else 0
     tile_sz = int(os.environ.get("ANIME6B_TILE", "0"))
     if os.path.isdir(pos[0]):
         batch(pos[0], pos[1], target, tile=tile_sz, mode=mode, denoise=denoise,
-              compare=compare, overwrite=overwrite, no_check=no_check)
+              compare=compare, overwrite=overwrite, no_check=no_check,
+              recursive=recursive, min_side=min_side, report=report, gif_mode=gif_mode)
     else:
         upscale(pos[0], pos[1], target, tile=tile_sz, mode=mode,
-                denoise=denoise, compare=compare, no_check=no_check)
+                denoise=denoise, compare=compare, no_check=no_check, gif_mode=gif_mode)
