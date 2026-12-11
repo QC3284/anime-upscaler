@@ -43,6 +43,9 @@ def main():
     if len(sys.argv) < 3:
         print(__doc__)
         sys.exit(1)
+    print("[合规提示] 若水印是 AI 生成标识（如「豆包 AI 生成」），按《人工智能生成合成"
+          "内容标识办法》不得删除、篡改、隐匿；去除仅限个人自用，对外发布请保留"
+          "或替换为清晰可辨的标识。", flush=True)
     src, dst = sys.argv[1], sys.argv[2]
     img = imread_unicode(src)
     H, W = img.shape[:2]
