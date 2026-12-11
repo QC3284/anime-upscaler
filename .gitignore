@@ -1,0 +1,7 @@
+# 本地环境与模型（由 setup.sh 生成/下载）
+.venv/
+models/*.onnx
+__pycache__/
+*.pyc
+.selftest/
+.backend_cache.json
