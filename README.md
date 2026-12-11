@@ -191,6 +191,27 @@ rm -rf .venv && PYTHON=python3.13 bash setup.sh accel
 
 `PYTHON=...` 对普通初始化也生效：`PYTHON=python3.13 bash setup.sh`。
 
+### 换 Python 版本 / 多版本并存
+
+**venv 不能原地换版本**：`site-packages` 里的二进制是按 ABI 编译的（cp313 的 `.so` 在 3.14 下加载不了），`pyvenv.cfg` 也记着解释器路径。换版本必须新建 venv——但**工具本身不用重装**，代码、模型、配置都不动，只重装依赖（1~2 分钟）。
+
+想保留旧环境随时切回，别直接删，改名备份：
+
+```bash
+mv .venv .venv_old            # 备份，出问题可以直接改回来
+PYTHON=python3.13 bash setup.sh accel
+```
+
+更好的做法是**两个环境并存**，用 `VENV_DIR` 指定：
+
+```bash
+VENV_DIR=.venv313 PYTHON=python3.13 bash setup.sh accel   # 建一个 3.13 环境
+VENV_DIR=.venv313 ./run.sh upscale.py in.jpg out.png 2200  # 用它跑
+./run.sh upscale.py in.jpg out.png 2200                    # 默认环境不受影响
+```
+
+`VENV_DIR` 对 `setup.sh` / `run.sh` / `selftest.sh` 都生效。旧版本的 Python 在 Arch 上要装 AUR 的 `python313` 或 pyenv。
+
 > Arch 升级 Python 大版本后，`.venv/bin/python` 会变成悬空链接。`setup.sh` 检测到会**自动重建**；也可以在报错时手动 `rm -rf .venv` 后重跑。
 
 ## 目录

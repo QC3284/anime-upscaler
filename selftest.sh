@@ -5,7 +5,8 @@ set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 TMP="$DIR/.selftest"
 rm -rf "$TMP"; mkdir -p "$TMP"
-PY="$DIR/.venv/bin/python"
+VENV="${VENV_DIR:-.venv}"
+PY="$DIR/$VENV/bin/python"
 [ -x "$PY" ] || { echo "❌ 还没初始化，先跑 bash setup.sh"; exit 1; }
 
 echo "[1/4] 生成测试图 ..."

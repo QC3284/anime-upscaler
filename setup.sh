@@ -15,6 +15,7 @@ else
   CT=; CG=; CY=; CR=; CD=; CN=
 fi
 step() { echo "${CT}$1${CN} $2"; }
+VENV="${VENV_DIR:-.venv}"          # 多个 Python 版本可并存：VENV_DIR=.venv313
 cd "$DIR"
 
 step "[0/3]" "检查系统环境 ..."
@@ -22,21 +23,21 @@ PYBIN="${PYTHON:-python3}"
 command -v "$PYBIN" >/dev/null 2>&1 || { echo "${CR}❌ 没找到 $PYBIN，请先安装 Python 3.10+${CN}"; exit 1; }
 echo "   解释器: $($PYBIN -V 2>&1)"
 
-step "[1/3]" "创建本地虚拟环境 .venv ..."
-if [ -d .venv ] && [ ! -x .venv/bin/python ]; then
-  echo "   .venv 的 Python 已失效（Arch 等滚动发行版升级 Python 后常见），自动重建 ..."
-  rm -rf .venv
+step "[1/3]" "创建本地虚拟环境 $VENV ..."
+if [ -d "$VENV" ] && [ ! -x "$VENV/bin/python" ]; then
+  echo "   $VENV 的 Python 已失效（滚动发行版升级 Python 后常见），自动重建 ..."
+  rm -rf "$VENV"
 fi
-if [ ! -d .venv ]; then
-  "$PYBIN" -m venv .venv || { echo "${CR}❌ 创建 venv 失败：Debian/Ubuntu 需先 apt install python3-venv${CN}"; exit 1; }
+if [ ! -d "$VENV" ]; then
+  "$PYBIN" -m venv "$VENV" || { echo "${CR}❌ 创建 venv 失败：Debian/Ubuntu 需先 apt install python3-venv${CN}"; exit 1; }
 fi
 
-step "[2/3]" "安装基础依赖到 .venv ..."
-.venv/bin/pip install -q --upgrade pip
+step "[2/3]" "安装基础依赖到 $VENV ..."
+"$VENV/bin/pip" install -q --upgrade pip
 MIRROR="-i https://pypi.tuna.tsinghua.edu.cn/simple"
-if ! .venv/bin/pip install -q onnxruntime opencv-python-headless numpy pillow $MIRROR 2>/dev/null; then
+if ! "$VENV/bin/pip" install -q onnxruntime opencv-python-headless numpy pillow $MIRROR 2>/dev/null; then
   echo "${CY}   清华源失败，改用官方源重试 ...${CN}"
-  .venv/bin/pip install -q onnxruntime opencv-python-headless numpy pillow
+  "$VENV/bin/pip" install -q onnxruntime opencv-python-headless numpy pillow
 fi
 
 step "[3/3]" "下载 anime_6B 模型 (约18MB) ..."
@@ -61,13 +62,13 @@ fi
 
 echo ""
 step "[硬件]" "探测显卡与运行时 ..."
-.venv/bin/python "$DIR/gpu_probe.py" 2>/dev/null | sed 's/^/   /'
+"$VENV/bin/python" "$DIR/gpu_probe.py" 2>/dev/null | sed 's/^/   /'
 
 # bash setup.sh accel -> 按探测结果自动装加速包
 if [ "${1:-}" = "accel" ]; then
-  PYV=$(.venv/bin/python -c "import sys; print('%d.%d' % sys.version_info[:2])")
-  PLAT=$(.venv/bin/python -c "import sysconfig; print(sysconfig.get_platform())")
-  PKG=$(.venv/bin/python "$DIR/gpu_probe.py" --recommend 2>/dev/null)
+  PYV=$("$VENV/bin/python" -c "import sys; print('%d.%d' % sys.version_info[:2])")
+  PLAT=$("$VENV/bin/python" -c "import sysconfig; print(sysconfig.get_platform())")
+  PKG=$("$VENV/bin/python" "$DIR/gpu_probe.py" --recommend 2>/dev/null)
   echo ""
   echo "${CT}[accel]${CN} Python $PYV / $PLAT"
   if [ -z "$PKG" ] || [ "$PKG" = "none" ]; then
@@ -86,7 +87,7 @@ if [ "${1:-}" = "accel" ]; then
         echo "[accel] Python $PYV 没有 onnxruntime-openvino 的 wheel（官方目前只到 3.13）。"
         echo "        保持 CPU 版不变，工具可正常使用。"
         echo "        想用加速：装一个 3.13 的解释器后重建 venv，例如"
-        echo "          rm -rf .venv && PYTHON=python3.13 bash setup.sh accel"
+        echo "          VENV_DIR=.venv313 PYTHON=python3.13 bash setup.sh accel"
         exit 0 ;;
     esac
   fi
@@ -94,9 +95,9 @@ if [ "${1:-}" = "accel" ]; then
   # 预检：先确认能拿到 wheel，再动现有环境（否则卸载后装不上会很尴尬）
   TMPD=$(mktemp -d)
   PRE_OK=0
-  if .venv/bin/pip download -q --no-deps -d "$TMPD" "$PKG" $MIRROR 2>/dev/null; then
+  if "$VENV/bin/pip" download -q --no-deps -d "$TMPD" "$PKG" $MIRROR 2>/dev/null; then
     PRE_OK=1
-  elif .venv/bin/pip download -q --no-deps -d "$TMPD" "$PKG" 2>/dev/null; then
+  elif "$VENV/bin/pip" download -q --no-deps -d "$TMPD" "$PKG" 2>/dev/null; then
     PRE_OK=1
   fi
   rm -rf "$TMPD"
@@ -106,24 +107,24 @@ if [ "${1:-}" = "accel" ]; then
     exit 0
   fi
 
-  OLD_VER=$(.venv/bin/pip show onnxruntime 2>/dev/null | awk '/^Version:/{print $2}')
+  OLD_VER=$("$VENV/bin/pip" show onnxruntime 2>/dev/null | awk '/^Version:/{print $2}')
   echo "${CT}[accel]${CN} 安装 $PKG ..."
-  .venv/bin/pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml onnxruntime-openvino >/dev/null 2>&1 || true
-  if ! .venv/bin/pip install -q "$PKG" $MIRROR 2>/dev/null; then
+  "$VENV/bin/pip" uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml onnxruntime-openvino >/dev/null 2>&1 || true
+  if ! "$VENV/bin/pip" install -q "$PKG" $MIRROR 2>/dev/null; then
     echo "${CY}   镜像失败，改用官方源 ...${CN}"
-    if ! .venv/bin/pip install -q "$PKG"; then
+    if ! "$VENV/bin/pip" install -q "$PKG"; then
       echo "${CR}❌ 安装失败，回滚到 CPU 版 ...${CN}"
       if [ -n "$OLD_VER" ]; then
-        .venv/bin/pip install -q "onnxruntime==$OLD_VER" 2>/dev/null || .venv/bin/pip install -q onnxruntime
+        "$VENV/bin/pip" install -q "onnxruntime==$OLD_VER" 2>/dev/null || "$VENV/bin/pip" install -q onnxruntime
       else
-        .venv/bin/pip install -q onnxruntime
+        "$VENV/bin/pip" install -q onnxruntime
       fi
       echo "${CG}   已恢复 CPU 版，工具可正常使用。${CN}"
       exit 1
     fi
   fi
   rm -f "$DIR/.backend_cache.json"   # 后端变了，让下次重新实测
-  .venv/bin/python -c "import onnxruntime as o; print('   已装后端:', ', '.join(o.get_available_providers()))"
+  "$VENV/bin/python" -c "import onnxruntime as o; print('   已装后端:', ', '.join(o.get_available_providers()))"
   echo "${CD}   下次跑 upscale.py 会自动实测后端并选最快的（结果缓存在 .backend_cache.json）。${CN}"
   exit 0
 fi
