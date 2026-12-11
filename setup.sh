@@ -50,19 +50,58 @@ echo "[硬件] 探测显卡与运行时 ..."
 
 # bash setup.sh accel -> 按探测结果自动装加速包
 if [ "${1:-}" = "accel" ]; then
+  PYV=$(.venv/bin/python -c "import sys; print('%d.%d' % sys.version_info[:2])")
+  PLAT=$(.venv/bin/python -c "import sysconfig; print(sysconfig.get_platform())")
   PKG=$(.venv/bin/python "$DIR/gpu_probe.py" --recommend 2>/dev/null)
   echo ""
+  echo "[accel] Python $PYV / $PLAT"
   if [ -z "$PKG" ] || [ "$PKG" = "none" ]; then
     echo "[accel] 没有更合适的加速包，保持 CPU（这台机器上 CPU 已经是最快的）。"
     exit 0
   fi
+
+  # onnxruntime-openvino 的 wheel 只覆盖部分 Python 版本，且各版本覆盖范围不同：
+  #   1.24+  : cp311/312/313（没有 cp310）
+  #   1.23.0 : cp310/311/312/313
+  if [ "$PKG" = "onnxruntime-openvino" ]; then
+    case "$PYV" in
+      3.10) PKG="onnxruntime-openvino==1.23.0" ;;
+      3.11|3.12|3.13) PKG="onnxruntime-openvino" ;;
+      *)
+        echo "[accel] 你的 Python $PYV 没有 onnxruntime-openvino 的 wheel。"
+        echo "        官方只发布 3.10~3.13 的包；要用加速需换该区间的 Python 重建 .venv。"
+        echo "        保持 CPU 版不变，工具可正常使用。"
+        exit 0 ;;
+    esac
+  fi
+
+  # 预检：先确认能拿到 wheel，再动现有环境（否则卸载后装不上会很尴尬）
+  TMPD=$(mktemp -d)
+  PRE_OK=0
+  if .venv/bin/pip download -q --no-deps -d "$TMPD" "$PKG" $MIRROR 2>/dev/null; then
+    PRE_OK=1
+  elif .venv/bin/pip download -q --no-deps -d "$TMPD" "$PKG" 2>/dev/null; then
+    PRE_OK=1
+  fi
+  rm -rf "$TMPD"
+  if [ "$PRE_OK" != "1" ]; then
+    echo "❌ 预检失败：当前环境拿不到 $PKG 的 wheel（Python $PYV / $PLAT）。"
+    echo "   现有 CPU 版未改动，工具可正常使用。"
+    exit 0
+  fi
+
+  OLD_VER=$(.venv/bin/pip show onnxruntime 2>/dev/null | awk '/^Version:/{print $2}')
   echo "[accel] 安装 $PKG ..."
   .venv/bin/pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml onnxruntime-openvino >/dev/null 2>&1 || true
   if ! .venv/bin/pip install -q "$PKG" $MIRROR; then
     echo "   镜像失败，改用官方源 ..."
     if ! .venv/bin/pip install -q "$PKG"; then
       echo "❌ 安装失败，回滚到 CPU 版 ..."
-      .venv/bin/pip install -q onnxruntime
+      if [ -n "$OLD_VER" ]; then
+        .venv/bin/pip install -q "onnxruntime==$OLD_VER" 2>/dev/null || .venv/bin/pip install -q onnxruntime
+      else
+        .venv/bin/pip install -q onnxruntime
+      fi
       echo "   已恢复 CPU 版，工具可正常使用。"
       exit 1
     fi
