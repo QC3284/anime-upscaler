@@ -554,7 +554,9 @@ def batch(inp_dir, out_dir, target_w=0, tile=0, mode="model", denoise=None,
             ok += 1
             print(f"          └ {dt:.1f}s", flush=True)
             w0, h0 = meta.get(rel, ((0, 0), 1))[0]
-            row = [rel, f"{w0}x{h0}", "", mode, f"{dt:.1f}",
+            # 目标宽不大于原图时走的是直接缩放，不是 clean/model
+            used = "缩放" if (target_w > 0 and w0 and target_w <= w0 * 1.02) else mode
+            row = [rel, f"{w0}x{h0}", "", used, f"{dt:.1f}",
                    f"{sc[0]:.1f}" if sc else "", "成功", sc[2] if sc else ""]
             # 记录实际输出尺寸
             real = outs[0] if os.path.exists(outs[0]) else (outs[1] if len(outs) > 1 else "")
