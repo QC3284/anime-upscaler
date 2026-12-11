@@ -171,6 +171,28 @@ bash setup.sh accel            # 按探测结果自动装对应的加速包
 
 强制指定：`ANIME6B_PROVIDER=CUDAExecutionProvider ./run.sh upscale.py ...`
 
+### Python 版本的坑
+
+`onnxruntime-openvino` 的 wheel 只覆盖部分 Python 版本：
+
+| 包版本 | 支持的 Python |
+|---|---|
+| 1.24+ | 3.11 / 3.12 / 3.13 |
+| 1.23.0 | **3.10** / 3.11 / 3.12 / 3.13 |
+| 3.14 | **没有 wheel**（所有版本都不支持） |
+
+`setup.sh accel` 会先打印 Python 版本，按版本选包，并且**先预检 wheel 再动环境**——拿不到就直接退出，不会把能用的 CPU 版卸掉。
+
+Python 3.14（Arch 等滚动发行版）想用 OpenVINO，装一个 3.13 解释器后重建：
+
+```bash
+rm -rf .venv && PYTHON=python3.13 bash setup.sh accel
+```
+
+`PYTHON=...` 对普通初始化也生效：`PYTHON=python3.13 bash setup.sh`。
+
+> Arch 升级 Python 大版本后，`.venv/bin/python` 会变成悬空链接。`setup.sh` 检测到会**自动重建**；也可以在报错时手动 `rm -rf .venv` 后重跑。
+
 ## 目录
 
 ```

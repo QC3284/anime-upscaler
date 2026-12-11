@@ -9,11 +9,17 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
 
 echo "[0/3] 检查系统环境 ..."
-command -v python3 >/dev/null 2>&1 || { echo "❌ 没找到 python3，请先安装 Python 3.9+"; exit 1; }
+PYBIN="${PYTHON:-python3}"
+command -v "$PYBIN" >/dev/null 2>&1 || { echo "❌ 没找到 $PYBIN，请先安装 Python 3.10+"; exit 1; }
+echo "   解释器: $($PYBIN -V 2>&1)"
 
 echo "[1/3] 创建本地虚拟环境 .venv ..."
+if [ -d .venv ] && [ ! -x .venv/bin/python ]; then
+  echo "   .venv 的 Python 已失效（Arch 等滚动发行版升级 Python 后常见），自动重建 ..."
+  rm -rf .venv
+fi
 if [ ! -d .venv ]; then
-  python3 -m venv .venv || { echo "❌ 创建 venv 失败：Debian/Ubuntu 需先 apt install python3-venv"; exit 1; }
+  "$PYBIN" -m venv .venv || { echo "❌ 创建 venv 失败：Debian/Ubuntu 需先 apt install python3-venv"; exit 1; }
 fi
 
 echo "[2/3] 安装基础依赖到 .venv ..."
@@ -68,9 +74,10 @@ if [ "${1:-}" = "accel" ]; then
       3.10) PKG="onnxruntime-openvino==1.23.0" ;;
       3.11|3.12|3.13) PKG="onnxruntime-openvino" ;;
       *)
-        echo "[accel] 你的 Python $PYV 没有 onnxruntime-openvino 的 wheel。"
-        echo "        官方只发布 3.10~3.13 的包；要用加速需换该区间的 Python 重建 .venv。"
+        echo "[accel] Python $PYV 没有 onnxruntime-openvino 的 wheel（官方目前只到 3.13）。"
         echo "        保持 CPU 版不变，工具可正常使用。"
+        echo "        想用加速：装一个 3.13 的解释器后重建 venv，例如"
+        echo "          rm -rf .venv && PYTHON=python3.13 bash setup.sh accel"
         exit 0 ;;
     esac
   fi
