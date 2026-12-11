@@ -38,6 +38,11 @@ except ImportError:
     sys.exit("缺少 onnxruntime，请先运行 bash setup.sh")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+from ui import (bar, c, dim, err, human_size, human_time, kv,  # noqa: E402
+                ok as succ, rule, tag, warn)
+
 MODEL = os.environ.get("ANIME6B_MODEL", os.path.join(HERE, "models", "realesrgan_anime6b.onnx"))
 
 # 分块大小 -> 实测峰值内存(MB)。1080p 图、4 线程实测，向上取整。
@@ -277,15 +282,16 @@ def select_backend(provs, threads):
         return [best] + [p for p in provs if p != best], \
                f"上次实测：{cache.get('note') or cache.get('desc', '')}"
 
-    print("[ALLINONE] 检测到多个后端，首次实测选最快（结果会缓存）...", flush=True)
+    print(f"{tag('后端')} 首次实测（结果会缓存）...", flush=True)
     times = {}
     for p in provs:
         try:
             times[p] = _bench_isolated(p, threads)
-            print(f"           {p}: {times[p]:.3f}s/块", flush=True)
-        except Exception as e:  # noqa: BLE001
+            print(f"       {p.replace('ExecutionProvider', ''):18s} "
+                  f"{c(f'{times[p]:.3f}s/块', 'cyan')}", flush=True)
+        except Exception:  # noqa: BLE001  失败原因通常很长，只在最终选择里体现
             times[p] = float("inf")
-            print(f"           {p}: 不可用（{e}）", flush=True)
+            print(f"       {p.replace('ExecutionProvider', ''):18s} {dim('不可用')}", flush=True)
 
     desc = " / ".join(f"{k.replace('ExecutionProvider','')} {v:.3f}s"
                       for k, v in times.items() if v != float("inf"))
@@ -374,7 +380,9 @@ def _run_tiles(img, sess, iname, tile, pad=16, scale=4, progress=True):
             n += 1
             if progress and (n % max(1, total // 10) == 0 or n == total):
                 el = time.time() - t0
-                print(f"  {n}/{total} 块  {el:.0f}s 已用  剩余约 {el / n * (total - n):.0f}s", flush=True)
+                eta = el / n * (total - n)
+                tail = "即将完成" if eta < 0.5 else f"剩余约 {human_time(eta)}"
+                print("  " + bar(n, total, f"{human_time(el)} 已用  {tail}"), flush=True)
     return o
 
 
@@ -387,19 +395,17 @@ def upscale_model(inp, out, target_w=0, tile=0, pad=16, scale=4, pre_denoise=Fal
     if tile <= 0:
         tile, auto = auto_tile()
 
-    print("[ALLINONE] 可用后端:", sorted(ort.get_available_providers()))
-    if auto:
-        print(f"[ALLINONE] 可用内存 {auto}MB -> 分块 {tile}px（可用 ANIME6B_TILE 强制指定）",
-              flush=True)
-    else:
-        print(f"[ALLINONE] 分块 {tile}px", flush=True)
-
     threads = int(os.environ.get("ANIME6B_THREADS", "0"))
     if threads <= 0:
         threads = max(1, min(4, os.cpu_count() or 1))
     provs, note = select_backend(pick_providers(), threads)
-    print(f"[ALLINONE] 本次使用: {provs[0]}" + (f"  ← {note}" if note else ""))
-    print(f"[ALLINONE] 线程 {threads}", flush=True)
+    short = provs[0].replace("ExecutionProvider", "")
+    line = (f"{tag('后端')} {c(short, 'bold')}"
+            + f" {dim('·')} 分块 {c(str(tile), 'cyan')}px"
+            + f" {dim('·')} 线程 {c(str(threads), 'cyan')}")
+    if auto:
+        line += f" {dim(f'· 按可用内存 {auto}MB 自动选')}"
+    print(line + (f"  {dim(note)}" if note else ""), flush=True)
     sess, iname = _open_session(provs, threads)
 
     src_arr = np.array(Image.open(inp).convert("RGB"))
@@ -408,7 +414,8 @@ def upscale_model(inp, out, target_w=0, tile=0, pad=16, scale=4, pre_denoise=Fal
         src_arr = denoise_rgb(src_arr, 6)
     img = src_arr.astype(np.float32) / 255.0
     h, w = img.shape[:2]
-    print(f"输入 {w}x{h} -> {w*scale}x{h*scale}")
+    print(f"{tag('输入')} {c(f'{w}x{h}', 'cyan')} {dim('->')} "
+          f"{c(f'{w*scale}x{h*scale}', 'cyan')}", flush=True)
 
     t0 = time.time()
     o = _run_tiles(img, sess, iname, tile, pad, scale)
@@ -420,7 +427,25 @@ def upscale_model(inp, out, target_w=0, tile=0, pad=16, scale=4, pre_denoise=Fal
                          Image.LANCZOS)
     save_image(res, out)
     if print_done:
-        print(f"完成 {n} 块 / {time.time() - t0:.1f}s -> {out} {res.width}x{res.height}")
+        el = time.time() - t0
+        try:
+            sz = human_size(os.path.getsize(out))
+        except OSError:
+            sz = ""
+        print(f"{succ('完成')} {dim(f'{n} 块 / {human_time(el)}')} -> "
+              f"{c(out, 'bold')} {c(f'{res.width}x{res.height}', 'cyan')}"
+              + (f" {dim(sz)}" if sz else ""))
+
+
+SCORE_COLORS = ((32, "green"), (28, "cyan"), (24, "yellow"), (0, "red"))
+
+
+def print_score(score):
+    """自检行：按改写程度着色，一眼看出该不该重做。"""
+    ps, mad, level = score
+    color = next(col for th, col in SCORE_COLORS if ps >= th)
+    print(f"{tag('自检')} 改写程度 {c(f'{ps:.1f}dB', color, 'bold')} "
+          f"{dim(f'{level}，平均差 {mad:.1f}')}", flush=True)
 
 
 def rewrite_score(src_img, result):
@@ -527,7 +552,7 @@ def batch(inp_dir, out_dir, target_w=0, tile=0, mode="model", denoise=None,
         w0, h0 = meta.get(rel, ((0, 0), 1))[0]
         rows.append([rel, f"{w0}x{h0}", "", "", "", "", "跳过", f"短边 ≥{min_side}px，未处理"])
     t_all = time.time()
-    print(f"[批量] {len(todo)} 张 -> {out_dir}", flush=True)
+    print(f"{tag('批量')} {c(str(len(todo)) + ' 张', 'bold')} {dim('->')} {out_dir}", flush=True)
 
     for i, (rel, src) in enumerate(todo, 1):
         stem, ext = os.path.splitext(rel)
@@ -539,11 +564,11 @@ def batch(inp_dir, out_dir, target_w=0, tile=0, mode="model", denoise=None,
             fmt = os.environ.get("ANIME_GIF_FORMAT", "webp").lower()
             outs.append(os.path.join(out_dir, stem + (".gif" if fmt == "gif" else ".webp")))
         if not overwrite and any(os.path.exists(o) for o in outs):
-            print(f"[{i}/{len(todo)}] 跳过（已存在）{rel}", flush=True)
+            print(f"{dim(f'[{i}/{len(todo)}]')} {dim('跳过（已存在）')} {rel}", flush=True)
             skip += 1
             rows.append([rel, "", "", "", "", "", "跳过", "输出已存在"])
             continue
-        print(f"[{i}/{len(todo)}] {rel}", flush=True)
+        print(f"{dim(f'[{i}/{len(todo)}]')} {c(rel, 'bold')}", flush=True)
         t = time.time()
         try:
             sc = upscale(src, dst, target_w, tile, mode=mode, denoise=denoise,
@@ -552,7 +577,7 @@ def batch(inp_dir, out_dir, target_w=0, tile=0, mode="model", denoise=None,
             if sc:
                 scores.append((rel, sc[0], sc[2]))
             ok += 1
-            print(f"          └ {dt:.1f}s", flush=True)
+            print(f"          {dim('└ ' + human_time(dt))}", flush=True)
             w0, h0 = meta.get(rel, ((0, 0), 1))[0]
             # 目标宽不大于原图时走的是直接缩放，不是 clean/model
             used = "缩放" if (target_w > 0 and w0 and target_w <= w0 * 1.02) else mode
@@ -566,27 +591,34 @@ def batch(inp_dir, out_dir, target_w=0, tile=0, mode="model", denoise=None,
             rows.append(row)
         except SystemExit as e:
             failed.append((rel, str(e)))
-            print(f"          └ 失败：{e}", flush=True)
+            print(f"          {err('└ 失败：')}{e}", flush=True)
             rows.append([rel, "", "", mode, "", "", "失败", str(e)[:120]])
         except Exception as e:  # noqa: BLE001
             failed.append((rel, repr(e)))
-            print(f"          └ 失败：{e!r}", flush=True)
+            print(f"          {err('└ 失败：')}{e!r}", flush=True)
             rows.append([rel, "", "", mode, "", "", "失败", repr(e)[:120]])
 
     dur = time.time() - t_all
     print("")
-    print(f"[批量] 完成 {ok} 张，跳过 {skip} 张，失败 {len(failed)} 张，"
-          f"总用时 {int(dur // 60)} 分 {dur % 60:.0f} 秒")
+    print(rule("完成"))
+    stat = (f"{succ(str(ok) + ' 张')}"
+            + (f"   {dim('跳过 ' + str(skip))}" if skip else "")
+            + (f"   {err('失败 ' + str(len(failed)))}" if failed else ""))
+    print(kv("结果", stat))
+    print(kv("耗时", c(human_time(dur), "cyan")))
+    print(kv("输出", out_dir))
     for n, e in failed:
-        print(f"   ✗ {n}: {e[:120]}")
+        print(f"  {err('✗')} {n}: {e[:120]}")
     if scores:
         avg = sum(v for _, v, _ in scores) / len(scores)
         worst = min(scores, key=lambda x: x[1])
-        print(f"[自检] 平均改写 {avg:.1f}dB；改写最多：{worst[0]}（{worst[1]:.1f}dB，{worst[2]}）")
+        print(kv("自检", f"平均 {c(f'{avg:.1f}dB', 'cyan')}   "
+                         f"最差 {worst[0]} {c(f'{worst[1]:.1f}dB', 'yellow')}（{worst[2]}）"))
         heavy = [x for x in scores if x[1] < 24]
         if heavy:
-            print("   重度改写：" + "，".join(f"{n} {p:.1f}dB" for n, p, _ in heavy))
-            print("   这些图建议用 --mode clean 或降低放大倍数重做。")
+            print("       " + warn("重度改写：")
+                  + "，".join(f"{n} {p:.1f}dB" for n, p, _ in heavy))
+            print(dim("       这些图建议用 --mode clean 或降低放大倍数重做"))
 
     if report:
         import csv
@@ -595,7 +627,8 @@ def batch(inp_dir, out_dir, target_w=0, tile=0, mode="model", denoise=None,
             wr = csv.writer(f)
             wr.writerow(["文件", "原尺寸", "输出尺寸", "模式", "耗时(s)", "改写(dB)", "状态", "说明"])
             wr.writerows(rows)
-        print(f"[报告] {report}（{len(rows)} 行，Excel 可直接打开）")
+        print(kv("报告", f"{report} {dim(f'{len(rows)} 行')}"))
+    print(rule())
 
 
 def upscale_gif(inp, out, target_w=0, tile=0, pad=16, scale=4, mode=None):
@@ -701,7 +734,7 @@ def upscale(inp, out, target_w=0, tile=0, mode="model", denoise=None, compare=Fa
             flat = Image.new("RGB", raw.size, (255, 255, 255))
             flat.paste(raw, (0, 0), a)
             src = flat
-            print("[提示] 带透明通道：按白底放大，结束后回填 alpha", flush=True)
+            print(warn("[提示] 带透明通道：按白底放大，结束后回填 alpha"), flush=True)
         else:
             src = raw.convert("RGB")
     else:
@@ -720,8 +753,14 @@ def upscale(inp, out, target_w=0, tile=0, mode="model", denoise=None, compare=Fa
     if target_w > 0 and target_w <= w * 1.02:
         res = src.resize((target_w, max(1, round(target_w * src.height / w))), Image.LANCZOS)
         out = _save_with_alpha(res, out, alpha)
-        print(f"[模式] 目标宽 {target_w} ≤ 原图 {w}，直接缩放，不放大", flush=True)
-        print(f"完成 -> {out} {res.width}x{res.height}")
+        print(f"{tag('模式')} {c('缩放', 'bold')} 目标宽 {target_w} ≤ 原图 {w}，"
+              f"不放大，直接重采样", flush=True)
+        try:
+            sz = human_size(os.path.getsize(out))
+        except OSError:
+            sz = ""
+        print(f"{succ('完成')} -> {c(out, 'bold')} "
+              f"{c(f'{res.width}x{res.height}', 'cyan')}" + (f" {dim(sz)}" if sz else ""))
         return None
 
     if mode == "auto":
@@ -732,21 +771,22 @@ def upscale(inp, out, target_w=0, tile=0, mode="model", denoise=None, compare=Fa
         chosen, reason = "model", "anime_6B 4x 超分"
     if denoise is None:
         denoise = False          # 默认不降噪：实测降噪会明显改变模型对画面的解读
-    print(f"[模式] {chosen}（噪点 {noise:.1f} / 锐度 {sharp:.0f}）— {reason}", flush=True)
+    print(f"{tag('模式')} {c(chosen, 'bold')} "
+          f"{dim(f'噪点 {noise:.1f} / 锐度 {sharp:.0f}')} — {reason}", flush=True)
     if chosen == "model" and target_w > 0 and mode == "model":
         ratio = target_w / w
         if ratio < 2.0 and min(w, src.height) > 800:
             mid = (w * 4) * (src.height * 4) / 1e6
-            print(f"[提示] 只放大 {ratio:.1f} 倍，却要按 4 倍算（中间 {mid:.0f}MP）。"
-                  f"这张图本身不小，--mode clean 几秒就能到同样尺寸", flush=True)
+            print(warn(f"[提示] 只放大 {ratio:.1f} 倍，却要按 4 倍算（中间 {mid:.0f}MP）。"
+                       f"这张图本身不小，--mode clean 几秒就能到同样尺寸"), flush=True)
     if chosen == "model" and noise >= 20 and denoise is False:
-        print("[提示] 噪点偏高：加 --denoise 能压掉颗粒，但会改变模型的解读（细节可能被重画）",
+        print(warn("[提示] 噪点偏高：加 --denoise 能压掉颗粒，但会改变模型的解读（细节可能被重画）"),
               flush=True)
     if chosen == "model" and target_w > 0:
         ratio = target_w / w
         if ratio >= 3 and min(w, src.height) < 600:
-            print(f"[提醒] 放大 {ratio:.1f} 倍且源图只有 {w}px：手指、文字、细线是模型猜的，"
-                  f"可能变形；在意结构就用 --mode clean", flush=True)
+            print(warn(f"[提醒] 放大 {ratio:.1f} 倍且源图只有 {w}px：手指、文字、细线是模型猜的，"
+                       f"可能变形；在意结构就用 --mode clean"), flush=True)
 
     t0 = time.time()
     if chosen == "clean":
@@ -755,10 +795,16 @@ def upscale(inp, out, target_w=0, tile=0, mode="model", denoise=None, compare=Fa
             print(f"[模式] 未给目标宽，clean 默认放大到 2 倍宽（{target_w}px）")
         res = clean_upscale(src, arr, target_w, denoise)
         out = _save_with_alpha(res, out, alpha)
-        print(f"完成 / {time.time() - t0:.1f}s -> {out} {res.width}x{res.height}")
+        el = time.time() - t0
+        try:
+            sz = human_size(os.path.getsize(out))
+        except OSError:
+            sz = ""
+        print(f"{succ('完成')} {dim(human_time(el))} -> {c(out, 'bold')} "
+              f"{c(f'{res.width}x{res.height}', 'cyan')}" + (f" {dim(sz)}" if sz else ""))
         score = None if no_check else rewrite_score(src, res.convert("RGB"))
         if score:
-            print(f"[自检] 改写程度 {score[0]:.1f}dB（{score[2]}，平均差 {score[1]:.1f}）", flush=True)
+            print_score(score)
     else:
         if alpha is not None:
             tin = tempfile.mktemp(suffix=".png")
@@ -772,13 +818,18 @@ def upscale(inp, out, target_w=0, tile=0, mode="model", denoise=None, compare=Fa
                 except OSError:
                     pass
             out = _save_with_alpha(res, out, alpha)
-            print(f"完成 -> {out} {res.width}x{res.height}")
+            try:
+                sz = human_size(os.path.getsize(out))
+            except OSError:
+                sz = ""
+            print(f"{succ('完成')} -> {c(out, 'bold')} "
+                  f"{c(f'{res.width}x{res.height}', 'cyan')}" + (f" {dim(sz)}" if sz else ""))
         else:
             upscale_model(inp, out, target_w, tile, pre_denoise=denoise)
             res = Image.open(out).convert("RGB")
         score = None if no_check else rewrite_score(src, res)
         if score:
-            print(f"[自检] 改写程度 {score[0]:.1f}dB（{score[2]}，平均差 {score[1]:.1f}）", flush=True)
+            print_score(score)
 
     if compare:
         root, _ = os.path.splitext(out)

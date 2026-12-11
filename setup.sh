@@ -6,31 +6,40 @@
 #   Windows 任意卡 : .venv/bin/pip install onnxruntime-directml -i https://pypi.tuna.tsinghua.edu.cn/simple
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# 颜色：只在终端里启用，重定向到文件时不输出转义符
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  CT=$'\033[36;1m'; CG=$'\033[32;1m'; CY=$'\033[33;1m'
+  CR=$'\033[31;1m'; CD=$'\033[90m'; CN=$'\033[0m'
+else
+  CT=; CG=; CY=; CR=; CD=; CN=
+fi
+step() { echo "${CT}$1${CN} $2"; }
 cd "$DIR"
 
-echo "[0/3] 检查系统环境 ..."
+step "[0/3]" "检查系统环境 ..."
 PYBIN="${PYTHON:-python3}"
-command -v "$PYBIN" >/dev/null 2>&1 || { echo "❌ 没找到 $PYBIN，请先安装 Python 3.10+"; exit 1; }
+command -v "$PYBIN" >/dev/null 2>&1 || { echo "${CR}❌ 没找到 $PYBIN，请先安装 Python 3.10+${CN}"; exit 1; }
 echo "   解释器: $($PYBIN -V 2>&1)"
 
-echo "[1/3] 创建本地虚拟环境 .venv ..."
+step "[1/3]" "创建本地虚拟环境 .venv ..."
 if [ -d .venv ] && [ ! -x .venv/bin/python ]; then
   echo "   .venv 的 Python 已失效（Arch 等滚动发行版升级 Python 后常见），自动重建 ..."
   rm -rf .venv
 fi
 if [ ! -d .venv ]; then
-  "$PYBIN" -m venv .venv || { echo "❌ 创建 venv 失败：Debian/Ubuntu 需先 apt install python3-venv"; exit 1; }
+  "$PYBIN" -m venv .venv || { echo "${CR}❌ 创建 venv 失败：Debian/Ubuntu 需先 apt install python3-venv${CN}"; exit 1; }
 fi
 
-echo "[2/3] 安装基础依赖到 .venv ..."
+step "[2/3]" "安装基础依赖到 .venv ..."
 .venv/bin/pip install -q --upgrade pip
 MIRROR="-i https://pypi.tuna.tsinghua.edu.cn/simple"
-if ! .venv/bin/pip install -q onnxruntime opencv-python-headless numpy pillow $MIRROR; then
-  echo "   清华源失败，改用官方源重试 ..."
+if ! .venv/bin/pip install -q onnxruntime opencv-python-headless numpy pillow $MIRROR 2>/dev/null; then
+  echo "${CY}   清华源失败，改用官方源重试 ...${CN}"
   .venv/bin/pip install -q onnxruntime opencv-python-headless numpy pillow
 fi
 
-echo "[3/3] 下载 anime_6B 模型 (约18MB) ..."
+step "[3/3]" "下载 anime_6B 模型 (约18MB) ..."
 M="$DIR/models/realesrgan_anime6b.onnx"
 mkdir -p "$DIR/models"
 if [ ! -s "$M" ]; then
@@ -44,14 +53,14 @@ if [ ! -s "$M" ]; then
   SIZE=$(wc -c < "$M.tmp" | tr -d ' ')
   if [ "$SIZE" -lt 10000000 ]; then
     rm -f "$M.tmp"
-    echo "❌ 模型下载不完整（$SIZE 字节），请检查网络后重跑 bash setup.sh"
+    echo "${CR}❌ 模型下载不完整（$SIZE 字节），请检查网络后重跑 bash setup.sh${CN}"
     exit 1
   fi
   mv "$M.tmp" "$M"
 fi
 
 echo ""
-echo "[硬件] 探测显卡与运行时 ..."
+step "[硬件]" "探测显卡与运行时 ..."
 .venv/bin/python "$DIR/gpu_probe.py" 2>/dev/null | sed 's/^/   /'
 
 # bash setup.sh accel -> 按探测结果自动装加速包
@@ -60,7 +69,7 @@ if [ "${1:-}" = "accel" ]; then
   PLAT=$(.venv/bin/python -c "import sysconfig; print(sysconfig.get_platform())")
   PKG=$(.venv/bin/python "$DIR/gpu_probe.py" --recommend 2>/dev/null)
   echo ""
-  echo "[accel] Python $PYV / $PLAT"
+  echo "${CT}[accel]${CN} Python $PYV / $PLAT"
   if [ -z "$PKG" ] || [ "$PKG" = "none" ]; then
     echo "[accel] 没有更合适的加速包，保持 CPU（这台机器上 CPU 已经是最快的）。"
     exit 0
@@ -92,35 +101,35 @@ if [ "${1:-}" = "accel" ]; then
   fi
   rm -rf "$TMPD"
   if [ "$PRE_OK" != "1" ]; then
-    echo "❌ 预检失败：当前环境拿不到 $PKG 的 wheel（Python $PYV / $PLAT）。"
-    echo "   现有 CPU 版未改动，工具可正常使用。"
+    echo "${CR}❌ 预检失败：当前环境拿不到 $PKG 的 wheel（Python $PYV / $PLAT）。${CN}"
+    echo "${CD}   现有 CPU 版未改动，工具可正常使用。${CN}"
     exit 0
   fi
 
   OLD_VER=$(.venv/bin/pip show onnxruntime 2>/dev/null | awk '/^Version:/{print $2}')
-  echo "[accel] 安装 $PKG ..."
+  echo "${CT}[accel]${CN} 安装 $PKG ..."
   .venv/bin/pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml onnxruntime-openvino >/dev/null 2>&1 || true
-  if ! .venv/bin/pip install -q "$PKG" $MIRROR; then
-    echo "   镜像失败，改用官方源 ..."
+  if ! .venv/bin/pip install -q "$PKG" $MIRROR 2>/dev/null; then
+    echo "${CY}   镜像失败，改用官方源 ...${CN}"
     if ! .venv/bin/pip install -q "$PKG"; then
-      echo "❌ 安装失败，回滚到 CPU 版 ..."
+      echo "${CR}❌ 安装失败，回滚到 CPU 版 ...${CN}"
       if [ -n "$OLD_VER" ]; then
         .venv/bin/pip install -q "onnxruntime==$OLD_VER" 2>/dev/null || .venv/bin/pip install -q onnxruntime
       else
         .venv/bin/pip install -q onnxruntime
       fi
-      echo "   已恢复 CPU 版，工具可正常使用。"
+      echo "${CG}   已恢复 CPU 版，工具可正常使用。${CN}"
       exit 1
     fi
   fi
   rm -f "$DIR/.backend_cache.json"   # 后端变了，让下次重新实测
   .venv/bin/python -c "import onnxruntime as o; print('   已装后端:', ', '.join(o.get_available_providers()))"
-  echo "   下次跑 upscale.py 会自动实测后端并选最快的（结果缓存在 .backend_cache.json）。"
+  echo "${CD}   下次跑 upscale.py 会自动实测后端并选最快的（结果缓存在 .backend_cache.json）。${CN}"
   exit 0
 fi
 
 echo ""
-echo "✅ 完成！所有东西都在本文件夹内。"
+echo "${CG}✅ 完成！所有东西都在本文件夹内。${CN}"
 echo "   自检: bash selftest.sh"
 echo "   试跑: ./run.sh upscale.py 图片.jpg 输出.jpg 2200"
 echo "   批量: ./run.sh upscale.py 图片目录 输出目录 2200"
