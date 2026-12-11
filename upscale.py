@@ -300,6 +300,67 @@ def select_backend(provs, threads):
     return [best] + [p for p in provs if p != best], note
 
 
+def _open_session(provs, threads):
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = threads
+    so.inter_op_num_threads = 1
+    sess = None
+    last_err = None
+    for i in range(len(provs)):
+        try:
+            sess = ort.InferenceSession(MODEL, so, providers=provs[i:])
+            if i:
+                print(f"[ALLINONE] 后端切换为 {provs[i]}")
+            break
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            print(f"[ALLINONE] {provs[i]} 初始化失败，尝试下一个: {e}")
+    if sess is None:
+        sys.exit(f"推理后端全部失败: {last_err}")
+    return sess, sess.get_inputs()[0].name
+
+
+def _run_tiles(img, sess, iname, tile, pad=16, scale=4, progress=True):
+    """分块推理 + 接缝羽化，返回 uint8 RGB 数组。img 为 float32 0~1。"""
+    h, w = img.shape[:2]
+    o = np.zeros((h * scale, w * scale, 3), np.uint8)
+    nx, ny = (w + tile - 1) // tile, (h + tile - 1) // tile
+    total = nx * ny
+    t0 = time.time()
+    n = 0
+    for y in range(0, h, tile):
+        for x in range(0, w, tile):
+            y0 = max(0, y - pad); x0 = max(0, x - pad)
+            y1 = min(h, y + tile + pad); x1 = min(w, x + tile + pad)
+            r = sess.run(None, {iname: img[y0:y1, x0:x1].transpose(2, 0, 1)[None]})[0][0].transpose(1, 2, 0)
+            ry, rx = y0 * scale, x0 * scale
+            y4, x4 = y * scale, x * scale
+            y4e = y4 + min(tile, h - y) * scale
+            x4e = x4 + min(tile, w - x) * scale
+
+            core = np.clip(r[y4 - ry:y4e - ry, x4 - rx:x4e - rx], 0, 1)
+            o[y4:y4e, x4:x4e] = (core * 255 + 0.5).astype(np.uint8)
+
+            L = min(pad, x) * scale
+            T = min(pad, y) * scale
+            if L > 0:
+                nb = np.clip(r[y4 - ry:y4e - ry, x4 - L - rx:x4 - rx], 0, 1)
+                ob = o[y4:y4e, x4 - L:x4].astype(np.float32) / 255.0
+                a = _ramp(L)[None, :, None]
+                o[y4:y4e, x4 - L:x4] = (np.clip(ob * (1 - a) + nb * a, 0, 1) * 255 + 0.5).astype(np.uint8)
+            if T > 0:
+                nb = np.clip(r[y4 - T - ry:y4 - ry, x4 - L - rx:x4e - rx], 0, 1)
+                ob = o[y4 - T:y4, x4 - L:x4e].astype(np.float32) / 255.0
+                a = _ramp(T)[:, None, None]
+                o[y4 - T:y4, x4 - L:x4e] = (np.clip(ob * (1 - a) + nb * a, 0, 1) * 255 + 0.5).astype(np.uint8)
+
+            n += 1
+            if progress and (n % max(1, total // 10) == 0 or n == total):
+                el = time.time() - t0
+                print(f"  {n}/{total} 块  {el:.0f}s 已用  剩余约 {el / n * (total - n):.0f}s", flush=True)
+    return o
+
+
 def upscale_model(inp, out, target_w=0, tile=0, pad=16, scale=4, pre_denoise=False,
                   print_done=True):
     if not os.path.isfile(MODEL):
@@ -316,35 +377,13 @@ def upscale_model(inp, out, target_w=0, tile=0, pad=16, scale=4, pre_denoise=Fal
     else:
         print(f"[ALLINONE] 分块 {tile}px", flush=True)
 
-    # 线程数：默认上限 4。实测单张图推理超过 4 线程收益为负（同步开销 > 并行收益）。
-    # 可用 ANIME6B_THREADS 覆盖。
     threads = int(os.environ.get("ANIME6B_THREADS", "0"))
     if threads <= 0:
         threads = max(1, min(4, os.cpu_count() or 1))
-
     provs, note = select_backend(pick_providers(), threads)
     print(f"[ALLINONE] 本次使用: {provs[0]}" + (f"  ← {note}" if note else ""))
     print(f"[ALLINONE] 线程 {threads}", flush=True)
-
-    so = ort.SessionOptions()
-    so.intra_op_num_threads = threads
-    so.inter_op_num_threads = 1
-
-    # 装了加速后端但初始化失败（驱动/模型不支持）时自动退回下一个
-    sess = None
-    last_err = None
-    for i in range(len(provs)):
-        try:
-            sess = ort.InferenceSession(MODEL, so, providers=provs[i:])
-            if i:
-                print(f"[ALLINONE] 后端切换为 {provs[i]}")
-            break
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-            print(f"[ALLINONE] {provs[i]} 初始化失败，尝试下一个: {e}")
-    if sess is None:
-        sys.exit(f"推理后端全部失败: {last_err}")
-    iname = sess.get_inputs()[0].name
+    sess, iname = _open_session(provs, threads)
 
     src_arr = np.array(Image.open(inp).convert("RGB"))
     if pre_denoise:
@@ -354,46 +393,9 @@ def upscale_model(inp, out, target_w=0, tile=0, pad=16, scale=4, pre_denoise=Fal
     h, w = img.shape[:2]
     print(f"输入 {w}x{h} -> {w*scale}x{h*scale}")
 
-    o = np.zeros((h * scale, w * scale, 3), np.uint8)
-
-    nx, ny = (w + tile - 1) // tile, (h + tile - 1) // tile
-    total = nx * ny
     t0 = time.time()
-    n = 0
-    for y in range(0, h, tile):
-        for x in range(0, w, tile):
-            y0 = max(0, y - pad); x0 = max(0, x - pad)
-            y1 = min(h, y + tile + pad); x1 = min(w, x + tile + pad)
-            r = sess.run(None, {iname: img[y0:y1, x0:x1].transpose(2, 0, 1)[None]})[0][0].transpose(1, 2, 0)
-            ry, rx = y0 * scale, x0 * scale
-
-            y4, x4 = y * scale, x * scale
-            y4e = y4 + min(tile, h - y) * scale
-            x4e = x4 + min(tile, w - x) * scale
-
-            # 1) 核心区直接落盘
-            core = np.clip(r[y4 - ry:y4e - ry, x4 - rx:x4e - rx], 0, 1)
-            o[y4:y4e, x4:x4e] = (core * 255 + 0.5).astype(np.uint8)
-
-            # 2) 左/上重叠带羽化融合，消除分块接缝
-            L = min(pad, x) * scale
-            T = min(pad, y) * scale
-            if L > 0:
-                nb = np.clip(r[y4 - ry:y4e - ry, x4 - L - rx:x4 - rx], 0, 1)
-                ob = o[y4:y4e, x4 - L:x4].astype(np.float32) / 255.0
-                a = _ramp(L)[None, :, None]
-                o[y4:y4e, x4 - L:x4] = (np.clip(ob * (1 - a) + nb * a, 0, 1) * 255 + 0.5).astype(np.uint8)
-            if T > 0:
-                nb = np.clip(r[y4 - T - ry:y4 - ry, x4 - L - rx:x4e - rx], 0, 1)
-                ob = o[y4 - T:y4, x4 - L:x4e].astype(np.float32) / 255.0
-                a = _ramp(T)[:, None, None]
-                o[y4 - T:y4, x4 - L:x4e] = (np.clip(ob * (1 - a) + nb * a, 0, 1) * 255 + 0.5).astype(np.uint8)
-
-            n += 1
-            if n % max(1, total // 10) == 0 or n == total:
-                el = time.time() - t0
-                eta = el / n * (total - n)
-                print(f"  {n}/{total} 块  {el:.0f}s 已用  剩余约 {eta:.0f}s", flush=True)
+    o = _run_tiles(img, sess, iname, tile, pad, scale)
+    n = ((w + tile - 1) // tile) * ((h + tile - 1) // tile)
 
     res = Image.fromarray(o)
     if target_w > 0 and target_w != res.width:
@@ -404,7 +406,26 @@ def upscale_model(inp, out, target_w=0, tile=0, pad=16, scale=4, pre_denoise=Fal
         print(f"完成 {n} 块 / {time.time() - t0:.1f}s -> {out} {res.width}x{res.height}")
 
 
-IMG_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+def rewrite_score(src_img, result):
+    """和「纯缩放」比，量化这次放大了多少东西。返回 (PSNR, 平均差, 等级)。"""
+    ref = src_img.resize(result.size, Image.LANCZOS)
+    a = np.array(ref, np.float32)
+    b = np.array(result, np.float32)
+    mse = float(np.mean((a - b) ** 2))
+    ps = 99.0 if mse < 1e-8 else 10 * np.log10(255.0 ** 2 / mse)
+    mad = float(np.mean(np.abs(a - b)))
+    if ps >= 32:
+        level = "几乎只是缩放"
+    elif ps >= 28:
+        level = "轻度改写"
+    elif ps >= 24:
+        level = "明显改写"
+    else:
+        level = "重度改写"
+    return ps, mad, level
+
+
+IMG_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")
 
 
 def batch(inp_dir, out_dir, target_w=0, tile=0, mode="model", denoise=None,
@@ -424,8 +445,13 @@ def batch(inp_dir, out_dir, target_w=0, tile=0, mode="model", denoise=None,
     for i, name in enumerate(files, 1):
         src = os.path.join(inp_dir, name)
         stem, ext = os.path.splitext(name)
-        dst = os.path.join(out_dir, stem + ext.lower())
-        if os.path.exists(dst) and not overwrite:
+        ext = ext.lower()
+        dst = os.path.join(out_dir, stem + ext)
+        outs = [dst]
+        if ext == ".gif":
+            fmt = os.environ.get("ANIME_GIF_FORMAT", "webp").lower()
+            outs.append(os.path.join(out_dir, stem + (".gif" if fmt == "gif" else ".webp")))
+        if not overwrite and any(os.path.exists(o) for o in outs):
             print(f"[{i}/{len(files)}] 跳过（已存在）{name}", flush=True)
             skip += 1
             continue
@@ -458,48 +484,78 @@ def batch(inp_dir, out_dir, target_w=0, tile=0, mode="model", denoise=None,
         heavy = [x for x in scores if x[1] < 24]
         if heavy:
             print("   重度改写：" + "，".join(f"{n} {p:.1f}dB" for n, p, _ in heavy))
-            print("   这些图建议用 --mode clean 或缩小放大倍数重做。")
+            print("   这些图建议用 --mode clean 或降低放大倍数重做。")
 
 
-def _save_with_alpha(res, out, alpha):
-    """有透明通道就回填，必要时改存 PNG。"""
-    if alpha is not None:
-        res = res.convert("RGBA")
-        res.putalpha(alpha.resize(res.size, Image.LANCZOS))
-        root, ext = os.path.splitext(out)
-        if ext.lower() not in (".png", ".webp"):
-            out = root + ".png"
-    save_image(res, out)
-    return out
+def upscale_gif(inp, out, target_w=0, tile=0, pad=16, scale=4):
+    """逐帧超分再拼回动画。默认输出 WebP（GIF 只有 256 色）。"""
+    gif = Image.open(inp)
+    n = gif.n_frames
+    fmt = os.environ.get("ANIME_GIF_FORMAT", "webp").lower()
+    root, _ = os.path.splitext(out)
+    out = root + (".gif" if fmt == "gif" else ".webp")
+    print(f"[动画] {n} 帧，逐帧推理 -> {fmt.upper()}（ANIME_GIF_FORMAT=gif 可改回 GIF）",
+          flush=True)
 
+    if tile <= 0:
+        tile, _ = auto_tile()
+    threads = int(os.environ.get("ANIME6B_THREADS", "0"))
+    if threads <= 0:
+        threads = max(1, min(4, os.cpu_count() or 1))
+    provs, note = select_backend(pick_providers(), threads)
+    print(f"[ALLINONE] 本次使用: {provs[0]}" + (f"  ← {note}" if note else ""), flush=True)
+    sess, iname = _open_session(provs, threads)
 
-def rewrite_score(src_img, result):
-    """和「纯缩放」比，量化这次放大了多少东西。返回 (PSNR, 平均差, 等级)。
+    tmp = tempfile.mkdtemp(prefix="gif_")
+    paths, durs = [], []
+    t0 = time.time()
+    for i in range(n):
+        gif.seek(i)
+        durs.append(max(20, int(gif.info.get("duration", 100))))
+        fr = gif.convert("RGBA")
+        a = fr.getchannel("A")
+        has_a = a.getextrema()[0] < 250
+        flat = Image.new("RGB", fr.size, (255, 255, 255))
+        flat.paste(fr, (0, 0), a)
+        arr = np.array(flat).astype(np.float32) / 255.0
+        o = _run_tiles(arr, sess, iname, tile, pad, scale, progress=False)
+        res = Image.fromarray(o)
+        if target_w > 0 and target_w != res.width:
+            res = res.resize((target_w, max(1, round(target_w * res.height / res.width))),
+                             Image.LANCZOS)
+        if has_a:
+            res = res.convert("RGBA")
+            res.putalpha(a.resize(res.size, Image.LANCZOS))
+        fp = os.path.join(tmp, f"{i:04d}.png")
+        res.save(fp)
+        paths.append(fp)
+        if (i + 1) % 5 == 0 or i == n - 1:
+            el = time.time() - t0
+            print(f"  {i+1}/{n} 帧  {el:.0f}s 已用  剩余约 {el/(i+1)*(n-i-1):.0f}s", flush=True)
 
-    注意：它衡量的是「偏离纯缩放的程度」，不是「好不好看」。
-    模型改脸、改手这类语义错误，它只能反映成「改写较多」。
-    """
-    ref = src_img.resize(result.size, Image.LANCZOS)
-    a = np.array(ref, np.float32)
-    b = np.array(result, np.float32)
-    mse = float(np.mean((a - b) ** 2))
-    ps = 99.0 if mse < 1e-8 else 10 * np.log10(255.0 ** 2 / mse)
-    mad = float(np.mean(np.abs(a - b)))
-    if ps >= 32:
-        level = "几乎只是缩放"
-    elif ps >= 28:
-        level = "轻度改写"
-    elif ps >= 24:
-        level = "明显改写"
+    imgs = [Image.open(fp) for fp in paths]
+    kw = dict(save_all=True, append_images=imgs[1:], loop=0)
+    if fmt == "gif":
+        imgs[0].save(out, **kw, duration=durs, disposal=2, optimize=False)
     else:
-        level = "重度改写"
-    return ps, mad, level
+        imgs[0].save(out, **kw, duration=durs, quality=90, method=4)
+    mb = os.path.getsize(out) / 1e6
+    print(f"完成 {n} 帧 / {time.time()-t0:.0f}s -> {out} "
+          f"{imgs[0].size[0]}x{imgs[0].size[1]} {mb:.1f}MB")
+    for fp in paths:
+        try:
+            os.remove(fp)
+        except OSError:
+            pass
 
 
 def upscale(inp, out, target_w=0, tile=0, mode="model", denoise=None, compare=False,
             no_check=False):
     """入口：先判断该不该用模型，再分派。"""
     raw = Image.open(inp)
+    if getattr(raw, "n_frames", 1) > 1:
+        upscale_gif(inp, out, target_w, tile)
+        return None
     alpha = None
     if raw.mode in ("RGBA", "LA") or (raw.mode == "P" and "transparency" in raw.info):
         raw = raw.convert("RGBA")
@@ -517,6 +573,13 @@ def upscale(inp, out, target_w=0, tile=0, mode="model", denoise=None, compare=Fa
     arr = np.array(src)
     w = src.width
     noise, sharp = noise_score(arr), sharpness(arr)
+
+    if target_w <= 0:
+        px = (w * 4) * (src.height * 4)
+        if px > 50_000_000:
+            sys.exit(f"原图 {w}x{src.height}，4 倍要输出 {w*4}x{src.height*4}"
+                     f"（{px/1e6:.0f}MP，约 {px*3/1e9:.1f}GB 缓冲），太大。"
+                     f"请指定目标宽，例如 {w}")
 
     if target_w > 0 and target_w <= w * 1.02:
         res = src.resize((target_w, max(1, round(target_w * src.height / w))), Image.LANCZOS)
