@@ -1,0 +1,83 @@
+name: selftest
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 缓存模型
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: anime6b-onnx-v1
+
+      - name: 安装依赖
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -q --upgrade pip
+          .venv/bin/pip install -q numpy pillow onnxruntime opencv-python-headless pyflakes
+
+      - name: 下载模型（18MB）
+        run: |
+          if [ ! -f models/realesrgan_anime6b.onnx ]; then
+            mkdir -p models
+            curl -L --fail --retry 3 --max-time 600 \
+              -o models/realesrgan_anime6b.onnx \
+              https://huggingface.co/RekluzLabs/realesrgan_anime6b.onnx/resolve/main/realesrgan_anime6b.onnx \
+            || curl -L --fail --retry 3 --max-time 600 \
+              -o models/realesrgan_anime6b.onnx \
+              https://hf-mirror.com/RekluzLabs/realesrgan_anime6b.onnx/resolve/main/realesrgan_anime6b.onnx
+          fi
+          ls -lh models/
+
+      - name: 静态检查（未定义名称、语法）
+        run: |
+          .venv/bin/python -m py_compile upscale.py dewm.py gpu_probe.py
+          .venv/bin/python -m pyflakes upscale.py dewm.py gpu_probe.py
+          bash -n setup.sh run.sh selftest.sh
+
+      - name: 自检（去水印 + 超分）
+        run: bash selftest.sh
+
+      - name: 冒烟测试（批量 + CSV 报告 + 透明 PNG）
+        run: |
+          set -e
+          mkdir -p /tmp/in/sub
+          .venv/bin/python - <<'PY'
+          from PIL import Image, ImageDraw
+          import os
+          for i, p in enumerate(["/tmp/in/a.png", "/tmp/in/sub/b.png"]):
+              im = Image.new("RGB", (300, 400), (60 + i * 40, 90, 160))
+              d = ImageDraw.Draw(im)
+              d.ellipse((80, 80, 220, 220), fill=(240, 220, 200))
+              os.makedirs(os.path.dirname(p), exist_ok=True)
+              im.save(p)
+          # 带 alpha 的 PNG
+          im = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+          ImageDraw.Draw(im).ellipse((20, 20, 180, 180), fill=(200, 120, 255, 255))
+          im.save("/tmp/in/c_alpha.png")
+          PY
+          .venv/bin/python upscale.py /tmp/in /tmp/out 600 --recursive --report /tmp/out/r.csv
+          test -f /tmp/out/a.png
+          test -f /tmp/out/sub/b.png
+          test -f /tmp/out/r.csv
+          .venv/bin/python - <<'PY'
+          from PIL import Image
+          im = Image.open("/tmp/out/c_alpha.png")
+          assert im.mode == "RGBA", im.mode
+          a = im.getchannel("A")
+          assert a.getextrema()[0] < 10, "透明通道丢失"
+          print("alpha ok", im.size)
+          PY
