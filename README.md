@@ -1,5 +1,7 @@
 # 二次元插画超分工具包
 
+[![selftest](https://github.com/QC3284/anime-upscaler/actions/workflows/selftest.yml/badge.svg)](https://github.com/QC3284/anime-upscaler/actions/workflows/selftest.yml)
+
 一套**便携自包含**的本地超分工具：anime_6B 模型 + ONNX 推理，依赖装在文件夹内的 `.venv`，模型放在 `models/`，**不往系统全局装任何东西**。全部本地运行，无水印、不花积分、不受版权拦截。
 
 附带一个去水印脚本（OpenCV inpaint），处理带水印的素材。
