@@ -134,7 +134,7 @@ bash setup.sh accel            # 按探测结果自动装对应的加速包
 ## 目录
 
 ```
-anime_lockscreen_toolkit/
+anime-upscaler/
 ├── setup.sh        初始化(venv+依赖+模型)；setup.sh accel 装加速包
 ├── run.sh          用 venv 运行脚本
 ├── selftest.sh     本机自检（去水印 + 超分）
